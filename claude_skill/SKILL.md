@@ -37,7 +37,7 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | `-i / --id` | `MQTT_CLIENT_ID` | | MQTT client ID |
 | `-C / --cert` | `TLS_CERT` | | TLS certificate |
 | `-K / --key` | `TLS_KEY` | | TLS key |
-| `-S / --cacert` | `TLS_CA` | | TLS CA certificate |
+| `-S / --cacert` | `TLS_CA` | | TLS CA certificate (system CAs if omitted). Any TLS option enables TLS |
 | `-SSL / --use-ssl` | `MQTT_USE_SSL` | `False` | SSL without cert auth |
 | `-T / --transport` | `MQTT_TRANSPORT` | `tcp` | Transport: `tcp` or `websockets` |
 | `-r / --retries` | `MQTT_RETRIES` | `3` | Reconnect retries (0 = unlimited) |
@@ -399,4 +399,6 @@ class IrrigationConsumer(MqttConsumer):
 - The class is spelled `MqttComunicator` (one `m`) — this is an intentional (legacy) typo in the library.
 - Worker spawn/kill is only allowed from the master consumer (`app_id=0`). Calling it from a worker raises an error.
 - With mosquitto 2.x you need `allow_anonymous true` and an explicit `listener` line in `mosquitto.conf` for integration tests.
-- `connect_max_retries=0` means retry forever with exponential back-off (capped at 30 s).
+- `connect_max_retries=0` means retry forever, waiting longer after each attempt (capped at 30 s). Refused connections count as failed attempts.
+- Active subscriptions are restored after a reconnect, and `connect()` runs again.
+- A consumer that raises is logged and replaced by a new instance: `connect()` runs again, the failing message is not retried, and state in `self` is lost.

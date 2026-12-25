@@ -44,13 +44,15 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | -i / --id | MQTT Client ID | MQTT_CLIENT_ID | |
 | -C / --cert | TLS Certificate | TLS_CERT | |
 | -K / --key | TLS Key | TLS_KEY | |
-| -S / --cacert | TLS CA Certificate | TLS_CA | |
-| -SSL / --use-ssl | Use SSL (no certificate auth) | MQTT_USE_SSL | False |
+| -S / --cacert | TLS CA Certificate (system CAs if omitted) | TLS_CA | |
+| -SSL / --use-ssl | Use TLS without any of the options above | MQTT_USE_SSL | False |
 | -T / --transport | Transport type (tcp or websockets) | MQTT_TRANSPORT | tcp |
-| -r / --retries | Retries on disconnect (0 = unlimited) | MQTT_RETRIES | 3 |
+| -r / --retries | Retries when the connection fails, is refused or is lost (0 = unlimited) | MQTT_RETRIES | 3 |
 | Last argument | ASGI Application | | |
 
 Environment variables are supported via a `.env` file at the project root. A CLI argument always takes precedence over the corresponding environment variable.
+
+Setting any of the TLS options (`--cert`, `--key`, `--cacert` or `--use-ssl`) enables TLS.
 
 ## Consumer
 
@@ -90,6 +92,11 @@ class MyMqttConsumer(MqttConsumer):
     async def disconnect(self):
         await self.unsubscribe('my/testing/topic')
 ```
+
+### Reconnections and errors
+
+- `connect()` runs every time the broker accepts the connection, including reconnections. Active subscriptions are restored automatically.
+- If a consumer raises an exception, the error is logged and a new instance replaces it: `connect()` runs again and the remaining messages are delivered. The message that caused the error is not retried, and anything stored in `self` is lost.
 
 ## Consumer API
 
