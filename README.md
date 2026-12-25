@@ -48,11 +48,14 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | -SSL / --use-ssl | Use TLS without any of the options above | MQTT_USE_SSL | False |
 | -T / --transport | Transport type (tcp or websockets) | MQTT_TRANSPORT | tcp |
 | -r / --retries | Retries when the connection fails, is refused or is lost (0 = unlimited) | MQTT_RETRIES | 3 |
+| -m / --max-pending | Stop reading from the broker while a consumer has this many messages waiting (0 = no limit) | MQTT_MAX_PENDING | 1000 |
 | Last argument | ASGI Application | | |
 
 Environment variables are supported via a `.env` file at the project root. A CLI argument always takes precedence over the corresponding environment variable.
 
 Setting any of the TLS options (`--cert`, `--key`, `--cacert` or `--use-ssl`) enables TLS.
+
+The process exits with code 1 when it gives up, for example when the retries run out or the application is not valid, and with code 0 after a normal shutdown.
 
 ## Consumer
 
@@ -97,6 +100,14 @@ class MyMqttConsumer(MqttConsumer):
 
 - `connect()` runs every time the broker accepts the connection, including reconnections. Active subscriptions are restored automatically.
 - If a consumer raises an exception, the error is logged and a new instance replaces it: `connect()` runs again and the remaining messages are delivered. The message that caused the error is not retried, and anything stored in `self` is lost.
+- Before that, `disconnect()` runs on the instance that crashed, so it can cancel the tasks it started. Anything it publishes, subscribes to or unsubscribes from at that point is ignored.
+- Consumers that keep crashing are restarted with a delay.
+- Consumers keep running while the broker is down. Messages published with QoS 1 or 2 are sent after reconnecting, up to 65,535 of them. Messages published with QoS 0 are lost, and the loss is logged.
+- When a consumer has `--max-pending` messages waiting, the server stops reading until it catches up, so the rest stay in the broker. The connection is shared, so this holds back every consumer of the same instance.
+
+### Shared subscriptions
+
+Subscribe to `$share/<group>/<topic>` to balance messages between several mqttasgi instances. Don't combine it with another subscription that covers the same topic in the same instance: MQTT 3.1.1 doesn't tell them apart, so the messages would not be balanced. A warning is logged when that happens.
 
 ## Consumer API
 

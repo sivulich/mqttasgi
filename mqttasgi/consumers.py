@@ -14,8 +14,46 @@ logger = logging.getLogger(__name__)
 
 class MqttConsumer(AsyncConsumer):
 
+    _taken = None  # event received but not dispatched yet
+    _disconnecting = False
+
     def __init__(self):
         self.subscribed_topics = set()
+
+    async def __call__(self, scope, receive, send):
+        async def tracked_receive():
+            self._taken = await receive()
+            return self._taken
+
+        try:
+            return await super().__call__(scope, tracked_receive, send)
+        except (Exception, asyncio.CancelledError):
+            await self._clean_up_crash(getattr(receive, 'unread', None))
+            raise
+
+    async def dispatch(self, message):
+        if message is self._taken:
+            self._taken = None
+        await super().dispatch(message)
+
+    async def _clean_up_crash(self, unread):
+        # Channels waits for the next event while it handles another one, so there may be one
+        # that nobody handled. The server gives it to the instance that replaces this one.
+        if self._taken is not None and unread is not None:
+            unread(self._taken)
+            self._taken = None
+        if self._disconnecting:
+            return
+        # Let the consumer release what it created in connect(). Its replacement keeps the
+        # subscriptions, so whatever it sends from now on is ignored.
+        self.base_send = self._ignore_send
+        try:
+            await self.disconnect()
+        except Exception:
+            logger.exception('[mqttasgi][consumer][crash] - disconnect() failed after a crash')
+
+    async def _ignore_send(self, message):
+        pass
 
     async def connect(self):
         pass
@@ -64,6 +102,7 @@ class MqttConsumer(AsyncConsumer):
         await self.connect()
 
     async def mqtt_disconnect(self, event):
+        self._disconnecting = True
         await self.disconnect()
         raise StopConsumer
 
