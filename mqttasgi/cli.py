@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import sys
 from .server import Server
 from .utils import get_application
 from dotenv import load_dotenv
@@ -47,6 +48,9 @@ def main():
     parser.add_argument("-r", "--retries", help="Maximum number of connection retries after unexpected disconnect (0 to always try to reconnect)",
                         default=os.environ.get("MQTT_RETRIES", 3), type=int)
 
+    parser.add_argument("-m", "--max-pending", help="Stop reading from the broker while a consumer has this many messages waiting (0 for no limit)",
+                        default=os.environ.get("MQTT_MAX_PENDING", 1000), type=int)
+
     parser.add_argument("application",
                         help=("The ASGI application instance to use as "
                               "path.to.module:application"))
@@ -77,10 +81,11 @@ def main():
         ca_cert=args.cacert,
         connect_max_retries=args.retries,
         use_ssl=args.use_ssl,
-        transport = args.transport
+        transport = args.transport,
+        max_pending_messages=args.max_pending
     )
 
-    server.run()
+    sys.exit(server.run())
 
 if __name__ == '__main__':
     main()
