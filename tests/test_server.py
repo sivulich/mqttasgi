@@ -94,13 +94,12 @@ class TestOnDisconnectCompatibility:
         server = self._make_stopped_server()
         server._on_disconnect(MagicMock(), {}, MagicMock(), MagicMock(), MagicMock())
 
-    def test_no_reconnect_when_stopped(self):
+    async def test_no_reconnect_when_stopped(self):
         """Does not attempt reconnect if server.stop is True."""
         server = self._make_stopped_server()
-        reconnect_called = []
-        server._handle_reconnect = lambda: reconnect_called.append(True)
-        server._on_disconnect(MagicMock(), {}, 0)
-        assert reconnect_called == []
+        server.client.connect = MagicMock()
+        assert await server._reconnect() is False
+        server.client.connect.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

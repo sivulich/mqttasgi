@@ -44,13 +44,18 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | -i / --id | MQTT Client ID | MQTT_CLIENT_ID | |
 | -C / --cert | TLS Certificate | TLS_CERT | |
 | -K / --key | TLS Key | TLS_KEY | |
-| -S / --cacert | TLS CA Certificate | TLS_CA | |
-| -SSL / --use-ssl | Use SSL (no certificate auth) | MQTT_USE_SSL | False |
+| -S / --cacert | TLS CA Certificate (system CAs if omitted) | TLS_CA | |
+| -SSL / --use-ssl | Use TLS without any of the options above | MQTT_USE_SSL | False |
 | -T / --transport | Transport type (tcp or websockets) | MQTT_TRANSPORT | tcp |
-| -r / --retries | Retries on disconnect (0 = unlimited) | MQTT_RETRIES | 3 |
+| -r / --retries | Retries when the connection fails, is refused or is lost (0 = unlimited) | MQTT_RETRIES | 3 |
+| -m / --max-pending | Experimental: stop reading from the broker while a consumer has this many messages waiting (0 = no limit) | MQTT_MAX_PENDING | 0 |
 | Last argument | ASGI Application | | |
 
 Environment variables are supported via a `.env` file at the project root. A CLI argument always takes precedence over the corresponding environment variable.
+
+Setting any of the TLS options (`--cert`, `--key`, `--cacert` or `--use-ssl`) enables TLS.
+
+The process exits with code 1 when it gives up, for example when the retries run out or the application is not valid, and with code 0 after a normal shutdown.
 
 ## Consumer
 
@@ -90,6 +95,34 @@ class MyMqttConsumer(MqttConsumer):
     async def disconnect(self):
         await self.unsubscribe('my/testing/topic')
 ```
+
+### Reconnections and errors
+
+- `connect()` runs every time the broker accepts the connection, including reconnections. Active subscriptions are restored automatically.
+- If a consumer raises an exception, the error is logged and a new instance replaces it: `connect()` runs again and the remaining messages are delivered. The message that caused the error is not retried, and anything stored in `self` is lost.
+- Before that, `disconnect()` runs on the instance that crashed, so it can cancel the tasks it started. Anything it publishes, subscribes to or unsubscribes from at that point is ignored. It has 5 seconds to finish.
+- The new instance also gets the retained messages of its subscriptions again, before the ones that were waiting. Other consumers subscribed to the same topics in the same instance receive them again too. A retained message that makes a consumer crash 3 times is skipped.
+- Consumers that keep crashing are restarted with a delay.
+- If a consumer crashes during shutdown, a new instance handles the messages it had left. Retained messages are not repeated in that case.
+- Consumers keep running while the broker is down. Messages published with QoS 1 or 2 are sent after reconnecting, up to 65,535 of them. Messages published with QoS 0 are lost, and the loss is logged.
+- Messages that a consumer hasn't handled yet wait in memory, and are lost if the process is killed. A warning is logged when 1,000 are waiting, and again each time that doubles. See `--max-pending` below to limit them.
+
+- `publish()` and the other methods can be used from a thread, for example with `async_to_sync(self.publish)(...)`. The call returns before the message is handed to the MQTT client.
+- When a worker is killed the broker keeps its subscriptions, and up to 10,000 of its messages are kept in memory until a consumer subscribes to them again. Further ones are lost, and the loss is logged.
+
+### Limiting pending messages (experimental)
+
+`--max-pending N` stops reading from the broker while a consumer has N messages waiting, and continues once it is down to half. It is off by default and may change in a future version. All consumers of an instance share one connection, so while reading is stopped:
+
+- No consumer of the instance receives messages.
+- Messages published with QoS 1 or 2 stop going out after about 20, because the broker's acknowledgements aren't read either.
+- The broker keeps the messages, up to its own limit. Mosquitto drops them after 1,000 by default (`max_queued_messages`), so raise that limit too. QoS 0 messages may be dropped earlier.
+
+A consumer that keeps crashing doesn't stop the reading, so its messages are not limited.
+
+### Shared subscriptions
+
+Subscribe to `$share/<group>/<topic>` to balance messages between several mqttasgi instances. Don't combine it with another subscription that covers the same topic in the same instance: MQTT 3.1.1 doesn't tell them apart, so the messages would not be balanced. A warning is logged when that happens.
 
 ## Consumer API
 
