@@ -23,6 +23,16 @@ _FLUSH_TIMEOUT = 2
 # A consumer that crashes on this many messages within the window restarts with a delay
 _MESSAGE_CRASH_LIMIT = 10
 _MESSAGE_CRASH_WINDOW = 10
+# Times a consumer may crash on the same retained message before it stops getting it
+_RETAINED_CRASH_LIMIT = 3
+# After subscribing again for a restarted consumer: seconds without retained messages that mean
+# there are no more, and seconds to wait for the broker to confirm the subscription
+_RETAINED_QUIET = 0.2
+_RETAINED_TIMEOUT = 5
+# Crashes not caused by a message that are tolerated while a closing consumer empties its queue
+_CLOSING_CRASH_LIMIT = 3
+# Messages kept in memory for the topics of killed workers
+_MAX_UNCLAIMED = 10000
 
 
 def _topic_filter(subscription):
@@ -98,7 +108,7 @@ class Server(object):
         self.client.on_subscribe = self._on_subscribe
         self.connect_max_retries = connect_max_retries
         self.client.on_message = lambda client, userdata, message: \
-            self._mqtt_receive(-1, message.topic, message.payload, message.qos)
+            self._mqtt_receive(-1, message.topic, message.payload, message.qos, message.retain)
 
         # The asyncio event loop drives the socket, see _watch_socket
         self.client.on_socket_open = self._on_socket_open
@@ -132,6 +142,10 @@ class Server(object):
         self._unconfirmed_subscriptions = {}
         self._shared_subscriptions = set()
         self.topic_queues = {}
+        self._unclaimed = 0  # messages in topic_queues
+        self._unclaimed_dropped = 0
+        # topics of killed workers, the broker still sends their messages
+        self._kept_subscriptions = set()
 
         self.mqtt_type_pub = mqtt_type_pub or "mqtt.pub"
         self.mqtt_type_sub = mqtt_type_sub or "mqtt.sub"
@@ -233,7 +247,9 @@ class Server(object):
     def _can_read(self):
         # Not while shutting down: paho would acknowledge messages that nobody handles.
         # While connecting the answer of the broker has to be read, even if paused.
-        return not self.stop and not (self._reading_paused and self._link_up)
+        # So do the retained messages that a restarted consumer waits for.
+        return not self.stop and not (self._reading_paused and self._link_up and not any(
+            data.get('renewing') for data in self.application_data.values()))
 
     def _update_reader(self):
         if self._watched_fd is not None:
@@ -337,8 +353,24 @@ class Server(object):
             tries += 1
         return False
 
-    def _mqtt_receive(self, subscription, topic, payload, qos):
+    def _drop_unclaimed(self, topic):
+        """
+        Whether to drop a message without subscribers. Only those of killed workers are limited:
+        the others belong to consumers that are still starting.
+        """
+        if self._unclaimed < _MAX_UNCLAIMED or \
+                not any(mqtt.topic_matches_sub(_topic_filter(kept), topic) for kept in self._kept_subscriptions):
+            return False
+        self._unclaimed_dropped += 1
+        if self._unclaimed_dropped == 1 or self._unclaimed_dropped % 1000 == 0:
+            self.log.error("[mqttasgi][mqtt][receive] - Message to {} of a killed worker was lost, {} are already "
+                           "waiting ({} lost so far)".format(topic, self._unclaimed, self._unclaimed_dropped))
+        return True
+
+    def _mqtt_receive(self, subscription, topic, payload, qos, retain=False):
         if subscription == -1:
+            if self._drop_unclaimed(topic):
+                return
             self.log.warning("[mqttasgi][mqtt][receive] - Received message that no app is subscribed"
                            " to topic:{} adding to queue".format(topic))
             if topic not in self.topic_queues:
@@ -349,6 +381,7 @@ class Server(object):
                         'payload': payload,
                         'qos': qos
                     }]
+            self._unclaimed += 1
             return
 
         apps = set()
@@ -358,15 +391,22 @@ class Server(object):
         for app_id in apps:
             if self.application_data[app_id].get('finished'):
                 continue
+            if retain and self._crashes_on_retained(app_id, topic, payload):
+                continue
+            message = {
+                'type': 'mqtt.msg',
+                'retained': bool(retain),  # removed before the consumer gets it
+                'mqtt': {
+                    'topic': topic,
+                    'payload': payload,
+                    'qos': qos
+                }
+            }
+            if retain and self.application_data[app_id].get('renewing'):
+                self.application_data[app_id]['retained'].append(message)
+                continue
             try:
-                self.application_data[app_id]['receive'].put_nowait({
-                    'type': 'mqtt.msg',
-                    'mqtt': {
-                        'topic': topic,
-                        'payload': payload,
-                        'qos': qos
-                    }
-                })
+                self.application_data[app_id]['receive'].put_nowait(message)
             except Exception as e:
                 self.log.error("[mqttasgi][mqtt][receive] - Cant add to queue"
                                "of {}".format(app_id))
@@ -374,6 +414,62 @@ class Server(object):
             else:
                 self._pause_reading_if_behind(app_id)
         self.log.debug("[mqttasgi][mqtt][receive] - Added message to queue app_ids:{} topic:{}".format(apps, topic))
+
+    def _crashes_on_retained(self, app_id, topic, payload):
+        """Whether a retained message has to be skipped, or the consumer would crash forever."""
+        payload_hash, crashes = self.application_data[app_id].get('crashed_on', {}).get(topic, (None, 0))
+        if crashes < _RETAINED_CRASH_LIMIT or payload_hash != hash(payload):
+            return False
+        self.log.error("[mqttasgi][mqtt][receive] - Application {} crashed {} times on the retained message of {}, "
+                       "skipping it".format(app_id, crashes, topic))
+        return True
+
+    def _renew_subscription(self, app_id, topic, qos):
+        """
+        Subscribe again for the replacement of a crashed consumer, so the broker repeats the
+        retained messages that the crashed one had received.
+        """
+        data = self.application_data[app_id]
+
+        def repeated(message):
+            return message.get('retained') and mqtt.topic_matches_sub(topic, message['mqtt']['topic'])
+
+        # Drop the copies that are still waiting
+        queue = data['receive']
+        for _ in range(queue.qsize()):
+            message = queue.get_nowait()
+            if not repeated(message):
+                queue.put_nowait(message)
+        data['retained'] = deque(message for message in data['retained'] if not repeated(message))
+        self._send_subscribe(topic, qos)
+        data['renewing'].add(topic)
+        self._update_reader()
+
+    async def _next_retained(self, data):
+        """
+        Next retained message for a restarted consumer, None once it has them all. They go
+        before the messages that were waiting, which may need what they contain. The broker
+        doesn't tell which one is the last, so that is when no more arrive for a moment.
+        """
+        started_at = quiet_since = self.loop.time()
+        while not data['retained'] and data['renewing']:
+            now = self.loop.time()
+            if data['closing'].is_set() or not self._link_up or now - started_at > _RETAINED_TIMEOUT:
+                break
+            if any(topic in self._unconfirmed_subscriptions for topic in data['renewing']):
+                quiet_since = now
+            elif now - quiet_since > _RETAINED_QUIET:
+                break
+            await asyncio.sleep(0.02)
+        if data['retained']:
+            return data['retained'].popleft()
+        self._stop_renewing(data)
+        return None
+
+    def _stop_renewing(self, data):
+        if data['renewing']:
+            data['renewing'].clear()
+            self._update_reader()
 
     def _configure_client(self):
         if self.username:
@@ -458,8 +554,11 @@ class Server(object):
             self.topics_subscription[topic] = {'qos': -1, 'apps': set()}
         status = self.topics_subscription[topic]
         qos_diff = qos - status['qos']
+        renew = topic in self.application_data[app_id].get('renew', ())
+        if renew:
+            self.application_data[app_id]['renew'].discard(topic)
 
-        if topic in self.application_data[app_id]['subscriptions'] and \
+        if not renew and topic in self.application_data[app_id]['subscriptions'] and \
                 qos == self.application_data[app_id]['subscriptions'][topic]:
 
             self.log.warning(
@@ -480,16 +579,20 @@ class Server(object):
             self.client.message_callback_add(topic_filter, lambda client, userdata,
                                                            message: self._mqtt_receive(topic, message.topic,
                                                                                        message.payload,
-                                                                                       message.qos))
+                                                                                       message.qos,
+                                                                                       message.retain))
             self._warn_shared_overlap(topic)
             self._send_subscribe(topic, qos)
             status['qos'] = qos
+        elif renew and not topic.startswith('$share/'):  # those never get retained messages
+            self._renew_subscription(app_id, topic, status['qos'])
         else:
             self.log.debug(
                 "[mqttasgi][app][subscribe] - Subscription to {}:{} has {} listeners".format(topic, status['qos'],
                                                                                                   len(status['apps']) + 1))
         status['apps'].add(app_id)
         self.topics_subscription[topic] = status
+        self._kept_subscriptions.discard(topic)
         flushed_topics = []
         for msg_topic in self.topic_queues:
             if mqtt.topic_matches_sub(_topic_filter(topic), msg_topic):
@@ -498,6 +601,7 @@ class Server(object):
                         .format(msg_topic, len(self.topic_queues[msg_topic])))
                 while len(self.topic_queues[msg_topic]) > 0:
                     msg = self.topic_queues[msg_topic].pop(0)
+                    self._unclaimed -= 1
                     try:
                         self.application_data[app_id]['receive'].put_nowait({
                             'type': 'mqtt.msg',
@@ -512,6 +616,7 @@ class Server(object):
         for msg_topic in flushed_topics:
             del self.topic_queues[msg_topic]
         if flushed_topics:
+            self._unclaimed_dropped = 0
             self._pause_reading_if_behind(app_id)
 
     def _warn_shared_overlap(self, topic):
@@ -552,6 +657,8 @@ class Server(object):
                 result, _ = self.client.unsubscribe(topic)
                 if result != mqtt.MQTT_ERR_SUCCESS:
                     self._pending_unsubscribes.add(topic)
+            else:
+                self._kept_subscriptions.add(topic)
             self._unconfirmed_subscriptions.pop(topic, None)
             self._shared_subscriptions.discard(topic)
             topic_filter = _topic_filter(topic)
@@ -597,7 +704,21 @@ class Server(object):
         await self.delete_application(new_app_id)
         pass
 
+    def _send_from_other_loop(self, app_id, msg):
+        # From a thread of the consumer. Not waited for: the server's loop may be blocked until
+        # that thread ends, and errors are only logged anyway.
+        coroutine = self._application_send(app_id, msg)
+        try:
+            asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        except RuntimeError:
+            coroutine.close()
+            self.log.error("[mqttasgi][app][send] - {} of application {} was lost, the server has stopped".format(
+                msg['type'], app_id))
+
     async def _application_send(self, app_id, msg):
+        if self.loop is not None and asyncio.get_running_loop() is not self.loop:
+            self._send_from_other_loop(app_id, msg)
+            return
         action_map = {
             self.mqtt_type_pub: self.mqtt_publish,
             self.mqtt_type_sub: self.mqtt_subscribe,
@@ -667,7 +788,13 @@ class Server(object):
             'finished': False,  # stopped by itself, gets no more messages
             'started': False,  # an instance asked for its first event
             'connect_seen': False,
-            'handling': None,  # type of the event being handled, None while idle
+            'handling': None,  # event being handled, None while idle
+            'took_message': False,  # the current instance got some message
+            'crash_logged': False,
+            'renew': set(),  # topics to subscribe again when the new instance asks for them
+            'renewing': set(),  # topics whose retained messages are being repeated
+            'retained': deque(),  # those messages, they go before the rest
+            'crashed_on': {},  # topic -> (hash of the payload, crashes)
         }
         self.application_data[app_id] = data
         data['task'] = self.loop.create_task(self._run_application(app_id, application, scope, data))
@@ -678,10 +805,12 @@ class Server(object):
 
     async def _run_instance(self, app_id, application, scope, data):
         """Run one instance of a consumer, until it finishes or crashes."""
-        active = True
+        # Not for the replacement of a killed worker, its id may be in use again
+        active = self.application_data.get(app_id) is data
         # A new instance has to go through connect() even if the broker connected earlier
         replay_connect = data['connect_seen']
         data['handling'] = None
+        data['took_message'] = data['crash_logged'] = False
 
         async def receive():
             nonlocal replay_connect
@@ -690,14 +819,19 @@ class Server(object):
             if replay_connect:
                 replay_connect = False
                 message = {'type': 'mqtt.connect', 'mqtt': {}}
-            elif data['returned']:
-                message = data['returned'].popleft()
             else:
-                message = await data['receive'].get()
-                self._resume_reading_if_ready()
-            data['handling'] = message['type']
+                message = await self._next_retained(data)
+                if message is None and data['returned']:
+                    message = data['returned'].popleft()
+                elif message is None:
+                    message = await data['receive'].get()
+                    self._resume_reading_if_ready()
+            message.pop('retained', None)
+            data['handling'] = message
             if message['type'] == 'mqtt.connect':
                 data['connect_seen'] = True
+            elif message['type'] == 'mqtt.msg':
+                data['took_message'] = True
             return message
 
         def unread(message):
@@ -705,6 +839,12 @@ class Server(object):
             data['handling'] = None
             if message['type'] != 'mqtt.connect':
                 data['returned'].append(message)
+
+        def crashed():
+            """Log the current exception, before a cleanup that may take long or fail."""
+            if not self._cancelling:
+                data['crash_logged'] = True
+                self.log.exception("[mqttasgi][app][crash] - Application {} crashed".format(app_id))
 
         async def send(message):
             # Tasks left behind by a finished instance must not act for the next one
@@ -715,10 +855,40 @@ class Server(object):
                                .format(message['type'], app_id))
 
         receive.unread = unread
+        receive.crashed = crashed
         try:
             await application({**scope}, receive=receive, send=send)
         finally:
             active = False
+            self._stop_renewing(data)
+
+    def _has_messages_to_close(self, data):
+        """Whether a closing consumer still has messages, they were acknowledged to the broker."""
+        while data['retained']:
+            data['returned'].appendleft(data['retained'].pop())
+        while not data['receive'].empty():
+            data['returned'].append(data['receive'].get_nowait())
+        for message in data['returned']:
+            if message['type'] == 'mqtt.disconnect':
+                return False
+            if message['type'] == 'mqtt.msg':
+                return True
+        return False
+
+    def _after_crash(self, data, lifetime):
+        """Remember what the replacement of a crashed consumer needs to know."""
+        if lifetime > _MAX_BACKOFF:
+            data['crashed_on'].clear()
+        if data['took_message']:
+            # It may have kept retained messages in memory. Otherwise they are still queued.
+            data['renew'] = set(data['subscriptions'])
+        message = data['handling']
+        if message is not None and message['type'] == 'mqtt.msg':
+            topic, payload_hash = message['mqtt']['topic'], hash(message['mqtt']['payload'])
+            previous_hash, crashes = data['crashed_on'].get(topic, (None, 0))
+            data['crashed_on'][topic] = (payload_hash, crashes + 1 if previous_hash == payload_hash else 1)
+            return True
+        return False
 
     async def _run_application(self, app_id, application, scope, data):
         """
@@ -726,6 +896,7 @@ class Server(object):
         instance takes over the remaining messages, after going through connect() again.
         """
         delay = 0
+        closing_crashes = 0
         message_crashes = deque(maxlen=_MESSAGE_CRASH_LIMIT)
         while True:
             started_at = self.loop.time()
@@ -742,17 +913,27 @@ class Server(object):
                 # Something the consumer awaited may have been cancelled, not this task
                 if self._cancelling:
                     raise
-                self.log.exception("[mqttasgi][app][crash] - Application {} crashed".format(app_id))
+                if not data['crash_logged']:
+                    self.log.exception("[mqttasgi][app][crash] - Application {} crashed".format(app_id))
 
-            if data['closing'].is_set():
-                return
             now = self.loop.time()
+            crashed_on_message = self._after_crash(data, now - started_at)
+            if data['closing'].is_set():
+                if not self._has_messages_to_close(data):
+                    return
+                # Every message crash uses up one message, so only the others need a limit
+                closing_crashes += not crashed_on_message
+                if closing_crashes >= _CLOSING_CRASH_LIMIT:
+                    self.log.error("[mqttasgi][app][crash] - Application {} keeps crashing, {} messages were lost"
+                                   .format(app_id, sum(m['type'] == 'mqtt.msg' for m in data['returned'])))
+                    return
+                continue
             if app_id == 0 and not data['started']:
                 # It never asked for an event, so this isn't a working application
                 self._exit_code = 1
                 self.loop.create_task(self.shutdown('APPLICATION_ERROR'))
                 return
-            if data['handling'] == 'mqtt.msg':
+            if crashed_on_message:
                 # That message is gone, so restart right away. Unless it keeps happening: the
                 # consumer may cause these messages itself, by publishing in connect().
                 message_crashes.append(now)
@@ -767,7 +948,8 @@ class Server(object):
             if delay:
                 try:
                     await asyncio.wait_for(data['closing'].wait(), delay)
-                    return
+                    if not self._has_messages_to_close(data):
+                        return
                 except asyncio.TimeoutError:
                     pass
 

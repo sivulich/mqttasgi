@@ -402,7 +402,10 @@ class IrrigationConsumer(MqttConsumer):
 - With mosquitto 2.x you need `allow_anonymous true` and an explicit `listener` line in `mosquitto.conf` for integration tests.
 - `connect_max_retries=0` means retry forever, waiting longer after each attempt (capped at 30 s). Refused connections count as failed attempts.
 - Active subscriptions are restored after a reconnect, and `connect()` runs again.
-- A consumer that raises is logged and replaced by a new instance: `disconnect()` runs on the old one (what it sends is ignored), `connect()` runs on the new one, the failing message is not retried, and state in `self` is lost. Cancel tasks started in `connect()` from `disconnect()`.
+- A consumer that raises is logged and replaced by a new instance: `disconnect()` runs on the old one (what it sends is ignored), `connect()` runs on the new one, the failing message is not retried, and state in `self` is lost. Cancel tasks started in `connect()` from `disconnect()`, which has 5 s to finish after a crash.
+- The replacement of a crashed consumer gets retained messages again, before the waiting ones (so do other consumers of the same topic in the instance). A retained message that causes 3 crashes is skipped.
+- `publish()` works from threads through `async_to_sync`. It returns before the message is handed to the MQTT client.
+- Up to 10,000 messages for the topics of killed workers are kept in memory until someone subscribes to them again. Further ones are lost and logged.
 - While the broker is down, QoS 1/2 publishes are kept and sent later; QoS 0 publishes are lost and logged.
 - Reading from the broker stops while a consumer has `--max-pending` messages waiting. This holds back all consumers of the instance.
 - Don't combine `$share/<group>/<topic>` with another subscription covering the same topic in one instance: messages would not be balanced.

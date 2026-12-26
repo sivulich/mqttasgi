@@ -100,10 +100,15 @@ class MyMqttConsumer(MqttConsumer):
 
 - `connect()` runs every time the broker accepts the connection, including reconnections. Active subscriptions are restored automatically.
 - If a consumer raises an exception, the error is logged and a new instance replaces it: `connect()` runs again and the remaining messages are delivered. The message that caused the error is not retried, and anything stored in `self` is lost.
-- Before that, `disconnect()` runs on the instance that crashed, so it can cancel the tasks it started. Anything it publishes, subscribes to or unsubscribes from at that point is ignored.
+- Before that, `disconnect()` runs on the instance that crashed, so it can cancel the tasks it started. Anything it publishes, subscribes to or unsubscribes from at that point is ignored. It has 5 seconds to finish.
+- The new instance also gets the retained messages of its subscriptions again, before the ones that were waiting. Other consumers subscribed to the same topics in the same instance receive them again too. A retained message that makes a consumer crash 3 times is skipped.
 - Consumers that keep crashing are restarted with a delay.
+- If a consumer crashes during shutdown, a new instance handles the messages it had left. Retained messages are not repeated in that case.
 - Consumers keep running while the broker is down. Messages published with QoS 1 or 2 are sent after reconnecting, up to 65,535 of them. Messages published with QoS 0 are lost, and the loss is logged.
 - When a consumer has `--max-pending` messages waiting, the server stops reading until it catches up, so the rest stay in the broker. The connection is shared, so this holds back every consumer of the same instance.
+
+- `publish()` and the other methods can be used from a thread, for example with `async_to_sync(self.publish)(...)`. The call returns before the message is handed to the MQTT client.
+- When a worker is killed the broker keeps its subscriptions, and up to 10,000 of its messages are kept in memory until a consumer subscribes to them again. Further ones are lost, and the loss is logged.
 
 ### Shared subscriptions
 

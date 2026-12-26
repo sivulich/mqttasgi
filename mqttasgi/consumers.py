@@ -11,6 +11,9 @@ import signal
 
 logger = logging.getLogger(__name__)
 
+# Seconds that disconnect() may take to clean up after a crash
+_CLEANUP_TIMEOUT = 5
+
 
 class MqttConsumer(AsyncConsumer):
 
@@ -28,6 +31,9 @@ class MqttConsumer(AsyncConsumer):
         try:
             return await super().__call__(scope, tracked_receive, send)
         except (Exception, asyncio.CancelledError):
+            crashed = getattr(receive, 'crashed', None)
+            if crashed is not None:
+                crashed()
             await self._clean_up_crash(getattr(receive, 'unread', None))
             raise
 
@@ -47,10 +53,18 @@ class MqttConsumer(AsyncConsumer):
         # Let the consumer release what it created in connect(). Its replacement keeps the
         # subscriptions, so whatever it sends from now on is ignored.
         self.base_send = self._ignore_send
+        cleanup = asyncio.ensure_future(self.disconnect())
         try:
-            await self.disconnect()
-        except Exception:
-            logger.exception('[mqttasgi][consumer][crash] - disconnect() failed after a crash')
+            await asyncio.wait([cleanup], timeout=_CLEANUP_TIMEOUT)
+        finally:
+            if not cleanup.done():
+                cleanup.cancel()
+        if not cleanup.done():
+            logger.error('[mqttasgi][consumer][crash] - disconnect() took over %ss after a crash, giving up on it',
+                         _CLEANUP_TIMEOUT)
+        elif not cleanup.cancelled() and cleanup.exception() is not None:
+            logger.error('[mqttasgi][consumer][crash] - disconnect() failed after a crash',
+                         exc_info=cleanup.exception())
 
     async def _ignore_send(self, message):
         pass

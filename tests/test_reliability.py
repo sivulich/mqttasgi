@@ -14,9 +14,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 import paho.mqtt.client as mqtt
 import pytest
+from asgiref.sync import async_to_sync
 from channels.exceptions import StopConsumer
 from channels.layers import get_channel_layer
 
@@ -315,6 +317,50 @@ def test_lost_publishes_are_logged(caplog):
     asyncio.run(send(65535 + 5, 1))  # paho has 65535 message ids
     assert 'to qos1 was lost, too many messages are waiting' in caplog.text
     assert server._dropped == 5
+
+
+def test_publish_from_a_thread_loses_nothing(broker, serve, client):
+    class Threaded(make_consumer()):
+        async def connect(self):
+            await super().connect()
+            self.thread = threading.Thread(target=self.work)
+            self.thread.start()
+
+        def work(self):
+            for i in range(1000):
+                async_to_sync(self.publish)('out', str(i), 1)
+
+        async def receive(self, mqtt_message):
+            await self.publish('echo', mqtt_message['payload'], 1)
+
+        async def disconnect(self):
+            self.thread.join()  # blocks the server's loop, the thread must not need it
+
+    broker.start('allow_anonymous true', 'max_queued_messages 0')
+    arrived = []
+    listener = client()
+    listener.on_message = lambda c, userdata, message: arrived.append(int(message.payload))
+    listener.subscribe('out', 1)
+    serve(Threaded)
+    for i in range(1000):
+        listener.publish('a/b', 'x', qos=1)
+    assert wait_for(lambda: len(arrived) >= 1000)
+    assert arrived == list(range(1000))
+
+
+def test_blocking_on_a_publishing_thread_does_not_deadlock(broker, serve, client):
+    class Joining(make_consumer()):
+        async def receive(self, mqtt_message):
+            thread = threading.Thread(target=lambda: async_to_sync(self.publish)('out', 'x', 1))
+            thread.start()
+            thread.join(3)
+            self.received.append(thread.is_alive())
+
+    broker.start()
+    serve(Joining)
+    assert wait_for(lambda: Joining.connects)
+    publish(client(), b'go')
+    assert wait_for(lambda: Joining.received == [False])
 
 
 # Throughput
@@ -626,6 +672,163 @@ def test_crash_in_a_channel_layer_handler_loses_no_message(broker, serve, client
     assert len(names) == 2
 
 
+def test_restarted_consumer_gets_retained_messages_again(broker, serve, client):
+    class Configured(MqttConsumer):
+        received = []
+
+        async def connect(self):
+            await self.subscribe('config', 1)
+            await self.subscribe('data', 1)
+
+        async def receive(self, mqtt_message):
+            assert 'retained' not in mqtt_message
+            if mqtt_message['topic'] == 'config':
+                self.config = mqtt_message['payload']
+            elif mqtt_message['payload'] == b'bad':
+                raise ValueError('boom')
+            else:
+                self.received.append((self.config, mqtt_message['payload']))
+
+    broker.start()
+    publisher = client()
+    publisher.publish('config', b'v1', qos=1, retain=True).wait_for_publish(5)
+    serve(Configured)
+    time.sleep(1)
+    for payload in (b'1', b'bad', b'2', b'3'):
+        publish(publisher, payload, 'data')
+        time.sleep(0.2)
+    assert wait_for(lambda: len(Configured.received) == 3)
+    assert Configured.received == [(b'v1', b'1'), (b'v1', b'2'), (b'v1', b'3')]
+
+
+@pytest.mark.parametrize('max_pending', [0, 5])
+def test_restarted_consumer_gets_retained_messages_before_the_waiting_ones(broker, serve, client, max_pending):
+    release = threading.Event()
+
+    class Configured(MqttConsumer):
+        connects, received, missing = [], [], []
+
+        async def connect(self):
+            self.config = {}
+            await self.subscribe('config/#', 1)
+            await self.subscribe('data', 1)
+            self.connects.append(1)
+
+        async def receive(self, mqtt_message):
+            if mqtt_message['topic'].startswith('config/'):
+                self.config[mqtt_message['topic']] = mqtt_message['payload']
+                return
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            if len(self.config) != 100:
+                self.missing.append(len(self.config))
+            if mqtt_message['payload'] == b'bad':
+                raise ValueError('boom')
+            self.received.append(mqtt_message['payload'])
+
+    broker.start()
+    publisher = client()
+    for i in range(100):
+        publisher.publish(f'config/{i}', b'v', qos=1, retain=True)
+    publish(publisher, b'', 'done')
+    server, _ = serve(Configured, max_pending_messages=max_pending)
+    time.sleep(1)
+    for payload in (b'bad', *(str(i).encode() for i in range(30))):
+        publisher.publish('data', payload, qos=1)
+    time.sleep(0.5)
+    release.set()
+    assert wait_for(lambda: len(Configured.received) == 30)
+    assert Configured.missing == []
+    assert len(Configured.connects) == 2
+
+
+def test_bad_retained_message_does_not_crash_a_consumer_forever(broker, serve, client, caplog):
+    class Picky(make_consumer('dev/#')):
+        async def receive(self, mqtt_message):
+            await super().receive(mqtt_message)
+            if mqtt_message['payload'] == b'bad':
+                raise ValueError('boom')
+
+    broker.start()
+    publisher = client()
+    publisher.publish('dev/bad', b'bad', qos=1, retain=True).wait_for_publish(5)
+    serve(Picky)
+    assert wait_for(lambda: 'skipping it' in caplog.text)
+    publish(publisher, b'ok', 'dev/ok')
+    assert wait_for(lambda: b'ok' in Picky.received)
+    assert Picky.received == [b'bad'] * 3 + [b'ok']
+
+
+def test_renewing_a_subscription_does_not_pile_up_retained_messages():
+    server = Server(None, 'localhost', 1883)
+    queue = asyncio.Queue()
+    server.application_data[0] = {'subscriptions': {}, 'receive': queue, 'renew': set(),
+                                  'renewing': set(), 'retained': deque()}
+
+    async def scenario():
+        await server.mqtt_subscribe(0, {'mqtt': {'topic': 'a/+', 'qos': 1}})
+        for payload, retain in ((b'1', True), (b'2', False), (b'3', True), (b'4', False)):
+            server._mqtt_receive('a/+', 'a/b', payload, 1, retain)
+        server.application_data[0]['renew'] = {'a/+'}
+        await server.mqtt_subscribe(0, {'mqtt': {'topic': 'a/+', 'qos': 1}})
+        return [queue.get_nowait()['mqtt']['payload'] for _ in range(queue.qsize())]
+
+    assert asyncio.run(scenario()) == [b'2', b'4']
+
+
+def test_stuck_cleanup_does_not_hide_the_crash(broker, serve, client, caplog, monkeypatch):
+    monkeypatch.setattr('mqttasgi.consumers._CLEANUP_TIMEOUT', 1)
+
+    class Stuck(make_consumer()):
+        async def receive(self, mqtt_message):
+            if mqtt_message['payload'] == b'bad':
+                raise ValueError('the real error')
+            await super().receive(mqtt_message)
+
+        async def disconnect(self):
+            if len(self.connects) == 1:
+                await asyncio.Event().wait()
+
+    broker.start()
+    serve(Stuck)
+    assert wait_for(lambda: Stuck.connects)
+    publisher = client()
+    publish(publisher, b'bad')
+    assert wait_for(lambda: 'the real error' in caplog.text, 0.7), 'logged before cleaning up'
+    publish(publisher, b'ok')
+    assert wait_for(lambda: Stuck.received == [b'ok'])
+    assert 'giving up on it' in caplog.text
+    assert caplog.text.count('Application 0 crashed') == 1
+
+
+# Killed workers
+
+def test_messages_of_a_killed_worker_are_limited(caplog, monkeypatch):
+    monkeypatch.setattr('mqttasgi.server._MAX_UNCLAIMED', 10)
+    server = Server(None, 'localhost', 1883)
+    queue = asyncio.Queue()
+    server.application_data[0] = {'subscriptions': {}, 'receive': queue}
+    subscription = {'mqtt': {'topic': 'data/+', 'qos': 1}}
+
+    async def scenario():
+        await server.mqtt_subscribe(0, subscription)
+        await server.mqtt_unsubscribe(0, subscription, soft=True)
+        for i in range(25):
+            server._mqtt_receive(-1, 'data/x', str(i), 1)
+        assert len(server.topic_queues['data/x']) == 10
+        assert 'of a killed worker was lost' in caplog.text
+        server._mqtt_receive(-1, 'other', 'x', 1)  # for a consumer that hasn't subscribed yet
+        assert len(server.topic_queues['other']) == 1
+
+        await server.mqtt_subscribe(0, subscription)
+        assert [queue.get_nowait()['mqtt']['payload'] for _ in range(10)] == [str(i) for i in range(10)]
+        await server.mqtt_unsubscribe(0, subscription, soft=True)
+        server._mqtt_receive(-1, 'data/x', 'new', 1)
+        assert len(server.topic_queues['data/x']) == 1
+
+    asyncio.run(scenario())
+
+
 # Shutdown
 
 def test_messages_arriving_during_shutdown_stay_in_the_broker(broker, serve, client):
@@ -649,6 +852,49 @@ def test_messages_arriving_during_shutdown_stay_in_the_broker(broker, serve, cli
 
     serve(SlowGoodbye, clean_session=False)
     assert wait_for(lambda: len(SlowGoodbye.received) == 5)
+
+
+@pytest.mark.parametrize('bad', [{3}, set(range(10)), {9}])
+def test_crash_during_shutdown_does_not_lose_the_other_messages(broker, serve, client, bad):
+    release = threading.Event()
+
+    class Fragile(make_consumer()):
+        async def receive(self, mqtt_message):
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            if int(mqtt_message['payload']) in bad:
+                raise ValueError('boom')
+            self.received.append(int(mqtt_message['payload']))
+
+    broker.start()
+    server, thread = serve(Fragile)
+    assert wait_for(lambda: Fragile.connects)
+    publisher = client()
+    for i in range(10):
+        publish(publisher, str(i))
+    assert wait_for(lambda: server.application_data[0]['receive'].qsize() == 9)
+    asyncio.run_coroutine_threadsafe(server.shutdown('test'), server.loop)
+    assert wait_for(lambda: server.stop)
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert Fragile.received == [i for i in range(10) if i not in bad]
+
+
+def test_shutdown_gives_up_on_a_consumer_that_cannot_connect(broker, serve, client, caplog):
+    class Broken(make_consumer()):
+        async def connect(self):
+            await super().connect()
+            raise ValueError('boom')
+
+    broker.start()
+    server, thread = serve(Broken)
+    assert wait_for(lambda: Broken.connects)
+    publisher = client()
+    for i in range(5):
+        publish(publisher, str(i))
+    stop(server, thread)
+    assert '5 messages were lost' in caplog.text
 
 
 def test_shutdown_completes_when_disconnect_crashes(broker, serve):
