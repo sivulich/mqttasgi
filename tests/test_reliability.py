@@ -429,6 +429,69 @@ def test_consumer_that_stops_itself_does_not_block_the_others(broker, serve, cli
     assert wait_for(lambda: len(Worker.received) == 50)
 
 
+def test_slow_consumer_does_not_pause_reading_by_default(broker, serve, client, caplog, monkeypatch):
+    monkeypatch.setattr('mqttasgi.server._LONG_QUEUE', 100)
+    release = threading.Event()
+
+    class Slow(make_consumer()):
+        async def receive(self, mqtt_message):
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            await super().receive(mqtt_message)
+
+    # The broker would drop messages if the server left them there
+    broker.start('allow_anonymous true', 'max_queued_messages 100')
+    server, _ = serve(Slow)
+    assert wait_for(lambda: Slow.connects)
+    publisher = client()
+    for i in range(1500):
+        publisher.publish('a/b', str(i), qos=1)
+        if i % 50 == 0:
+            time.sleep(0.02)
+    assert wait_for(lambda: server.application_data[0]['receive'].qsize() == 1499)
+    assert 1 <= caplog.text.count("can't keep up") <= 5
+    release.set()
+    assert wait_for(lambda: len(Slow.received) == 1500)
+
+
+@pytest.mark.parametrize('limit, expected', [(None, 0), (-1, 0), (0, 0), (5, 5)])
+def test_pending_limit(limit, expected):
+    assert Server(None, 'localhost', 1883, max_pending_messages=limit).max_pending_messages == expected
+
+
+@pytest.mark.parametrize('fails_in', ['connect', 'receive'])
+def test_crashing_consumer_does_not_block_the_others(broker, serve, client, fails_in):
+    class Healthy(make_consumer('good')):
+        pass
+
+    class Broken(make_consumer('bad')):
+        async def connect(self):
+            await super().connect()
+            if fails_in == 'connect':
+                raise ValueError('boom')
+
+        async def receive(self, mqtt_message):
+            raise ValueError('boom')
+
+    broker.start('allow_anonymous true', 'max_queued_messages 0')
+    server, _ = serve(Healthy, max_pending_messages=20)
+    assert wait_for(lambda: Healthy.connects)
+
+    async def add_worker():
+        server.application_type = Broken.as_asgi()
+        server.create_application(1)
+        server.application_data[1]['receive'].put_nowait({'type': 'mqtt.connect', 'mqtt': {}})
+
+    asyncio.run_coroutine_threadsafe(add_worker(), server.loop).result(5)
+    assert wait_for(lambda: Broken.connects)
+    publisher = client()
+    for i in range(200):
+        publisher.publish('bad', 'x', qos=1)
+    for i in range(20):
+        publisher.publish('good', str(i), qos=1)
+    assert wait_for(lambda: len(Healthy.received) == 20)
+
+
 def test_reconnects_while_reading_is_paused(broker, serve, client, caplog):
     release = threading.Event()
 

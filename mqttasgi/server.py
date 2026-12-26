@@ -31,6 +31,8 @@ _RETAINED_QUIET = 0.2
 _RETAINED_TIMEOUT = 5
 # Crashes not caused by a message that are tolerated while a closing consumer empties its queue
 _CLOSING_CRASH_LIMIT = 3
+# Messages waiting for a consumer that are worth a warning, repeated each time they double
+_LONG_QUEUE = 1000
 # Messages kept in memory for the topics of killed workers
 _MAX_UNCLAIMED = 10000
 
@@ -65,7 +67,7 @@ class Server(object):
     def __init__(self, application, host, port, username=None, password=None,
                  client_id=2407, mqtt_type_pub=None, mqtt_type_usub=None, mqtt_type_sub=None,
                  mqtt_type_msg=None, connect_max_retries=3, logger=None, clean_session=True, cert=None, key=None, ca_cert=None,
-                 use_ssl=False, transport ="tcp", max_pending_messages=1000):
+                 use_ssl=False, transport ="tcp", max_pending_messages=0):
 
         self.application_type = application
         self.application_data = {}
@@ -127,8 +129,9 @@ class Server(object):
         self._cancelling = False  # shutdown is cancelling the remaining tasks
         self._exit_code = 0
 
-        # Reading stops while a consumer has this many messages waiting, 0 to never stop
-        self.max_pending_messages = max_pending_messages
+        # Experimental: reading stops while a consumer has this many messages waiting, 0 to never
+        # stop. It also stops the acknowledgements of what we publish, see the README.
+        self.max_pending_messages = max(0, max_pending_messages or 0)
         self._reading_paused = False
         self._paused_recently = False
         self._dropped = 0  # publishes lost since the last connection
@@ -259,9 +262,16 @@ class Server(object):
                 self.loop.remove_reader(self._watched_fd)
 
     def _pause_reading_if_behind(self, app_id):
-        """Leave the messages in the broker when a consumer can't keep up."""
-        pending = self.application_data[app_id]['receive'].qsize()
-        if self.max_pending_messages and pending >= self.max_pending_messages and not self._reading_paused:
+        """Warn when a consumer can't keep up and, if enabled, leave the messages in the broker."""
+        data = self.application_data[app_id]
+        pending = data['receive'].qsize()
+        if pending >= data.get('warn_at', _LONG_QUEUE):
+            data['warn_at'] = pending * 2
+            self.log.warning("[mqttasgi][mqtt][receive] - Application {} can't keep up, it has {} messages "
+                             "waiting in memory".format(app_id, pending))
+        # A consumer that keeps crashing doesn't empty its queue, so it can't make the others wait
+        if self.max_pending_messages and pending >= self.max_pending_messages and \
+                not self._reading_paused and not data.get('failing'):
             self.log.warning("[mqttasgi][mqtt][receive] - Application {} has {} messages waiting, "
                              "reading is paused until it catches up".format(app_id, pending))
             self._reading_paused = self._paused_recently = True
@@ -269,7 +279,7 @@ class Server(object):
 
     def _resume_reading_if_ready(self):
         if self._reading_paused and all(data['receive'].qsize() <= self.max_pending_messages // 2
-                                        for data in self.application_data.values()):
+                                        for data in self.application_data.values() if not data.get('failing')):
             self.log.info("[mqttasgi][mqtt][receive] - Reading resumed")
             self._reading_paused = False
             self._update_reader()
@@ -791,6 +801,8 @@ class Server(object):
             'handling': None,  # event being handled, None while idle
             'took_message': False,  # the current instance got some message
             'crash_logged': False,
+            'failing': False,  # crashed and hasn't handled a message since
+            'warn_at': _LONG_QUEUE,
             'renew': set(),  # topics to subscribe again when the new instance asks for them
             'renewing': set(),  # topics whose retained messages are being repeated
             'retained': deque(),  # those messages, they go before the rest
@@ -815,6 +827,8 @@ class Server(object):
         async def receive():
             nonlocal replay_connect
             data['started'] = True
+            if data['handling'] is not None and data['handling']['type'] == 'mqtt.msg':
+                data['failing'] = False
             data['handling'] = None
             if replay_connect:
                 replay_connect = False
@@ -825,6 +839,8 @@ class Server(object):
                     message = data['returned'].popleft()
                 elif message is None:
                     message = await data['receive'].get()
+                    if data['receive'].qsize() <= _LONG_QUEUE // 2:
+                        data['warn_at'] = _LONG_QUEUE
                     self._resume_reading_if_ready()
             message.pop('retained', None)
             data['handling'] = message
@@ -916,6 +932,8 @@ class Server(object):
                 if not data['crash_logged']:
                     self.log.exception("[mqttasgi][app][crash] - Application {} crashed".format(app_id))
 
+            data['failing'] = True
+            self._resume_reading_if_ready()
             now = self.loop.time()
             crashed_on_message = self._after_crash(data, now - started_at)
             if data['closing'].is_set():
@@ -1002,6 +1020,8 @@ class Server(object):
             # RuntimeError: running in a non-main thread (e.g. during testing)
             pass
         # loop.set_exception_handler(self.handle_exception)
+        if self.max_pending_messages:
+            self.log.warning("[mqttasgi] - The limit of pending messages is experimental, see the README")
         self.log.info("MQTTASGI initialized. The complete MQTT ASGI protocol server.")
         self.log.info("MQTTASGI Event loops running forever, press Ctrl+C to interrupt.")
         self.log.info("pid %s: send SIGINT or SIGTERM to exit." % os.getpid())

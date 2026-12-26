@@ -41,7 +41,7 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | `-SSL / --use-ssl` | `MQTT_USE_SSL` | `False` | SSL without cert auth |
 | `-T / --transport` | `MQTT_TRANSPORT` | `tcp` | Transport: `tcp` or `websockets` |
 | `-r / --retries` | `MQTT_RETRIES` | `3` | Reconnect retries (0 = unlimited) |
-| `-m / --max-pending` | `MQTT_MAX_PENDING` | `1000` | Pause reading while a consumer has this many messages waiting (0 = no limit) |
+| `-m / --max-pending` | `MQTT_MAX_PENDING` | `0` | Experimental: pause reading while a consumer has this many messages waiting (0 = no limit) |
 
 All parameters can also be set via a `.env` file at the project root. CLI args take precedence over env vars.
 
@@ -407,5 +407,5 @@ class IrrigationConsumer(MqttConsumer):
 - `publish()` works from threads through `async_to_sync`. It returns before the message is handed to the MQTT client.
 - Up to 10,000 messages for the topics of killed workers are kept in memory until someone subscribes to them again. Further ones are lost and logged.
 - While the broker is down, QoS 1/2 publishes are kept and sent later; QoS 0 publishes are lost and logged.
-- Reading from the broker stops while a consumer has `--max-pending` messages waiting. This holds back all consumers of the instance.
+- `--max-pending` is experimental and off by default. While it pauses reading, no consumer of the instance receives messages, QoS 1/2 publishes stall after about 20, and the broker drops messages beyond its own queue limit (1,000 in mosquitto by default). Without it, unhandled messages wait in memory and a warning is logged from 1,000 on.
 - Don't combine `$share/<group>/<topic>` with another subscription covering the same topic in one instance: messages would not be balanced.

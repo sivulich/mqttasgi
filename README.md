@@ -48,7 +48,7 @@ mqttasgi -H localhost -p 1883 my_application.asgi:application
 | -SSL / --use-ssl | Use TLS without any of the options above | MQTT_USE_SSL | False |
 | -T / --transport | Transport type (tcp or websockets) | MQTT_TRANSPORT | tcp |
 | -r / --retries | Retries when the connection fails, is refused or is lost (0 = unlimited) | MQTT_RETRIES | 3 |
-| -m / --max-pending | Stop reading from the broker while a consumer has this many messages waiting (0 = no limit) | MQTT_MAX_PENDING | 1000 |
+| -m / --max-pending | Experimental: stop reading from the broker while a consumer has this many messages waiting (0 = no limit) | MQTT_MAX_PENDING | 0 |
 | Last argument | ASGI Application | | |
 
 Environment variables are supported via a `.env` file at the project root. A CLI argument always takes precedence over the corresponding environment variable.
@@ -105,10 +105,20 @@ class MyMqttConsumer(MqttConsumer):
 - Consumers that keep crashing are restarted with a delay.
 - If a consumer crashes during shutdown, a new instance handles the messages it had left. Retained messages are not repeated in that case.
 - Consumers keep running while the broker is down. Messages published with QoS 1 or 2 are sent after reconnecting, up to 65,535 of them. Messages published with QoS 0 are lost, and the loss is logged.
-- When a consumer has `--max-pending` messages waiting, the server stops reading until it catches up, so the rest stay in the broker. The connection is shared, so this holds back every consumer of the same instance.
+- Messages that a consumer hasn't handled yet wait in memory, and are lost if the process is killed. A warning is logged when 1,000 are waiting, and again each time that doubles. See `--max-pending` below to limit them.
 
 - `publish()` and the other methods can be used from a thread, for example with `async_to_sync(self.publish)(...)`. The call returns before the message is handed to the MQTT client.
 - When a worker is killed the broker keeps its subscriptions, and up to 10,000 of its messages are kept in memory until a consumer subscribes to them again. Further ones are lost, and the loss is logged.
+
+### Limiting pending messages (experimental)
+
+`--max-pending N` stops reading from the broker while a consumer has N messages waiting, and continues once it is down to half. It is off by default and may change in a future version. All consumers of an instance share one connection, so while reading is stopped:
+
+- No consumer of the instance receives messages.
+- Messages published with QoS 1 or 2 stop going out after about 20, because the broker's acknowledgements aren't read either.
+- The broker keeps the messages, up to its own limit. Mosquitto drops them after 1,000 by default (`max_queued_messages`), so raise that limit too. QoS 0 messages may be dropped earlier.
+
+A consumer that keeps crashing doesn't stop the reading, so its messages are not limited.
 
 ### Shared subscriptions
 
